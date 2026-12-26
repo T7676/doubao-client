@@ -26,6 +26,10 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      # GitHub Actions runner 的 DNS 偶发无法解析 db.fpc-fpc.net(curl 6),
+      # 固定解析到站点 IP 绕过 runner DNS, SNI/证书仍按域名校验
+      SITE_IP: '120.76.61.255'
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -41,7 +45,11 @@ jobs:
           SITE_URL: ${{ inputs.site_url }}
           UPLOAD_TOKEN: ${{ inputs.upload_token }}
         run: |
-          $r = curl.exe -sS --max-time 60 -H "X-T15-Token: $env:UPLOAD_TOKEN" "$env:SITE_URL/api/gh_build/ping"
+          $u = [uri]$env:SITE_URL
+          $resolve = "$($u.Host):443:$env:SITE_IP"
+          Write-Host "DNS => $(try { (Resolve-DnsName $u.Host -ErrorAction Stop | Select-Object -First 1).IPAddress } catch { $_.Exception.Message })"
+          Write-Host "curl --resolve $resolve"
+          $r = curl.exe -sS --max-time 60 --resolve $resolve -H "X-T15-Token: $env:UPLOAD_TOKEN" "$env:SITE_URL/api/gh_build/ping"
           Write-Host "ping => $r"
           if ($r -notmatch '"code":0') { throw "服务器连通/令牌校验失败: $r" }
 
@@ -53,10 +61,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $u = [uri]$env:SITE_URL
+          $resolve = "$($u.Host):443:$env:SITE_IP"
           $ok = $false
           for ($i = 1; $i -le 6; $i++) {
             Write-Host "download try $i ..."
-            curl.exe -sS --max-time 600 -o client-src.zip "$env:SITE_URL/api/gh_build/source?token=$env:UPLOAD_TOKEN"
+            curl.exe -sS --max-time 600 --resolve $resolve -o client-src.zip "$env:SITE_URL/api/gh_build/source?token=$env:UPLOAD_TOKEN"
             $sz = (Test-Path client-src.zip) ? (Get-Item client-src.zip).Length : 0
             Write-Host "curl exit=$LASTEXITCODE zip size=$sz"
             # 跨太平洋链路偶发截断(curl 18), 差几 KB 也过不了 size 关 → 必须验 zip 中央目录
@@ -234,6 +244,8 @@ jobs:
           if (-not $exe) { throw '未找到安装器产物 client-src/installer_out/doubao-*.exe' }
           Write-Host ("artifact: {0} size={1}" -f $exe.Name, $exe.Length)
           $api = "$env:SITE_URL/api/gh_build"
+          $u = [uri]$env:SITE_URL
+          $resolve = "$($u.Host):443:$env:SITE_IP"
           $uploadId = -join ((1..24) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
           $fullSha = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
           $bytes = [System.IO.File]::ReadAllBytes($exe.FullName)
@@ -255,7 +267,7 @@ jobs:
             Write-Host ("chunk {0}/{1} size={2} sha={3}" -f ($i + 1), $total, $take, $sha.Substring(0, 12))
             $tmpUrl = ($tmp -replace '\\', '/')
             Invoke-Retry {
-              $r = curl.exe -sS --max-time 900 -H "X-T15-Token: $env:UPLOAD_TOKEN" `
+              $r = curl.exe -sS --max-time 900 --resolve $resolve -H "X-T15-Token: $env:UPLOAD_TOKEN" `
                 -F "upload_id=$uploadId" -F "index=$($i + 1)" -F "total=$total" `
                 -F "sha256=$sha" -F "file=@$tmpUrl" "$api/chunk"
               Write-Host $r
@@ -266,7 +278,7 @@ jobs:
           }
           Write-Host 'all chunks uploaded, completing...'
           Invoke-Retry {
-            $r = curl.exe -sS --max-time 300 -H "X-T15-Token: $env:UPLOAD_TOKEN" `
+            $r = curl.exe -sS --max-time 300 --resolve $resolve -H "X-T15-Token: $env:UPLOAD_TOKEN" `
               -F "upload_id=$uploadId" -F "version=$env:VERSION" -F "total_chunks=$total" `
               -F "size=$($bytes.Length)" -F "sha256=$fullSha" `
               -F "run_url=$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID" `
